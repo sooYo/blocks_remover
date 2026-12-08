@@ -1,36 +1,47 @@
-import 'package:flame_learn/utils/list_ext.dart';
+//  block.dart
+//  Stack & Match
+//
+//  Created by Sooyo on 2026/12/08.
+//  Copyright (c) 2026 Yi Tech Studio. All rights reserved.
 
-/// block
-/// flame_learn
-///
-/// Created by sooyo on 2025/1/14
-/// Copyright (c) 2025 Heyooh Technology Co.,Ltd. All rights reserved.
-///
-
-/// This is the representation of blocks displayed on the screen
+/// Tile identities are shared by level data, saved games, and the UI.
 enum Block {
-  bull(0),
-  chair(1),
-  donut(2),
-  ghost(3),
-  hamburger(4),
-  kettle(5),
-  medicineKit(6),
-  motorcycle(7),
-  pliers(8),
-  rooster(9),
-  shovel(10),
-  spanner(11),
-  vehicle(12);
+  bull,
+  chair,
+  donut,
+  ghost,
+  hamburger,
+  kettle,
+  medicineKit,
+  motorcycle,
+  pliers,
+  rooster,
+  shovel,
+  spanner,
+  vehicle,
+}
 
-  const Block(this.id);
+class Tile {
+  const Tile(this.id, this.type, this.x, this.y, this.layer);
 
-  /// Find the [Block], if id is invalid, [none] shall be returned
-  static Block of(int id) => Block.values.safe(at: id) ?? Block.bull;
+  factory Tile.fromJson(List<dynamic> json) => Tile(
+    json[0] as int,
+    Block.values.byName(json[1] as String),
+    json[2] as int,
+    json[3] as int,
+    json[4] as int,
+  );
 
   final int id;
+  final Block type;
 
-  String get icon => '$name.png';
+  /// Coordinates use half-tile units, so a tile spans two units on both axes.
+  final int x;
+  final int y;
+  final int layer;
 
-  bool get isValid => id >= 0 && id < Block.values.length;
+  bool overlaps(Tile other) =>
+      (x - other.x).abs() < 2 && (y - other.y).abs() < 2;
+
+  List<Object> toJson() => [id, type.name, x, y, layer];
 }

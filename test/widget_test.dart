@@ -1,30 +1,89 @@
-// This is a basic Flutter widget test.
+//  widget_test.dart
+//  Stack & Match
 //
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
+//  Created by Sooyo on 2026/12/08.
+//  Copyright (c) 2026 Yi Tech Studio. All rights reserved.
 
-import 'package:flutter/material.dart';
+import 'dart:io';
+
+import 'package:flame_learn/game/progress.dart';
+import 'package:flame_learn/game/session.dart';
+import 'package:flame_learn/main.dart';
+import 'package:flame_learn/ui/board_view.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:flame_learn/main.dart';
+import 'level_content_test.dart' show readLevels;
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
-
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+  testWidgets('opens the tutorial and tray on a compact phone', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final directory = Directory.systemTemp.createTempSync('stack-match-test');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final levels = readLevels();
+    final store = _MemoryStore(File('${directory.path}/progress.json'));
+    await tester.pumpWidget(
+      MyApp(
+        levels: levels,
+        store: store,
+        progress: const PlayerProgress(
+          settings: PlayerSettings(sound: false, haptics: false),
+        ),
+      ),
+    );
     await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('Stack & Match'), findsOneWidget);
+    await tester.tap(find.text('Play'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Match three in a row'), findsOneWidget);
+    expect(find.text('0 / 7'), findsOneWidget);
+    expect(tester.getSize(find.byType(BoardView)).width, lessThan(320));
+    expect(tester.takeException(), isNull);
   });
+
+  testWidgets('resumes a Chinese-language board on a landscape tablet', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1194, 834);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final levels = readLevels();
+    final level = levels[2];
+    final session = GameSession(level)..take(level.solution.first);
+    await tester.pumpWidget(
+      MyApp(
+        levels: levels,
+        store: _MemoryStore(File('unused.json')),
+        progress: PlayerProgress(
+          completed: 2,
+          session: session,
+          settings: const PlayerSettings(
+            language: GameLanguage.chinese,
+            sound: false,
+            haptics: false,
+            reduceMotion: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('继续游戏'));
+    await tester.pump();
+    expect(find.text('第 3 关'), findsOneWidget);
+    expect(find.text('1 / 7'), findsOneWidget);
+    expect(tester.getSize(find.byType(BoardView)).width, greaterThan(500));
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MemoryStore extends ProgressStore {
+  _MemoryStore(super.file);
+
+  @override
+  Future<void> save(PlayerProgress progress) async {}
 }
