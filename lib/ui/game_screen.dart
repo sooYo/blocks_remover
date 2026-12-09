@@ -41,16 +41,19 @@ class GameScreen extends StatefulWidget {
   State<GameScreen> createState() => _GameScreenState();
 }
 
-class _GameScreenState extends State<GameScreen>
-    with SingleTickerProviderStateMixin {
+class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   final _feedback = GameFeedback();
   final _screenKey = GlobalKey();
   final _slots = List.generate(GameSession.trayCapacity, (_) => GlobalKey());
   late final AnimationController _motion;
+  late final AnimationController _heatPulse;
   _MoveAnimation? _flight;
+  MoveResult? _reward;
   bool _isPaused = false;
   Set<int> _highlighted = {};
   Timer? _highlightTimer;
+  Timer? _comboTimer;
+  Timer? _rewardTimer;
 
   bool get _reduceMotion =>
       widget.settings.reduceMotion || MediaQuery.disableAnimationsOf(context);
@@ -59,12 +62,26 @@ class _GameScreenState extends State<GameScreen>
   void initState() {
     super.initState();
     _motion = AnimationController(vsync: this);
+    _heatPulse = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    );
+    _scheduleComboExpiry();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncHeatPulse();
   }
 
   @override
   void dispose() {
     _highlightTimer?.cancel();
+    _comboTimer?.cancel();
+    _rewardTimer?.cancel();
     _motion.dispose();
+    _heatPulse.dispose();
     _feedback.dispose();
     super.dispose();
   }
@@ -75,25 +92,29 @@ class _GameScreenState extends State<GameScreen>
     final oldTray = session.tray;
     final move = session.take(id);
     if (move == null) return;
+    _syncHeatPulse();
     final slot =
         _slots[move.slot].currentContext?.findRenderObject() as RenderBox?;
     final screen = _screenKey.currentContext?.findRenderObject() as RenderBox?;
-    if (!_reduceMotion && slot != null && screen != null) {
+    if (slot != null && screen != null) {
       final target = slot.localToGlobal(slot.size.center(Offset.zero));
       _flight = _MoveAnimation(
         move,
         oldTray,
         screen.globalToLocal(origin),
         screen.globalToLocal(target),
+        reduceMotion: _reduceMotion,
       );
       _motion.duration = Duration(
-        milliseconds: move.matched.isEmpty ? 205 : 340,
+        milliseconds: _reduceMotion ? 120 : (move.matched.isEmpty ? 380 : 850),
       );
       _motion.forward(from: 0);
-      _highlight(move.unlocked);
+      if (!_reduceMotion) _highlight(move.unlocked);
     }
+    _presentReward(move);
     final cue = switch (session.phase) {
       GamePhase.won => GameCue.win,
+      _ when move.matched.isNotEmpty => GameCue.match,
       GamePhase.rescue || GamePhase.lost => GameCue.rescue,
       _ => move.matched.isEmpty ? GameCue.pick : GameCue.match,
     };
@@ -102,11 +123,58 @@ class _GameScreenState extends State<GameScreen>
     widget.onChanged();
   }
 
+  void _presentReward(MoveResult move) {
+    if (move.matched.isEmpty) {
+      if (widget.session.needsRescue) _resetRewardFeedback();
+      return;
+    }
+    _rewardTimer?.cancel();
+    _reward = move;
+    _rewardTimer = Timer(const Duration(milliseconds: 1900), () {
+      if (!mounted) return;
+      setState(() => _reward = null);
+    });
+    if (widget.session.combo > 0) _scheduleComboExpiry();
+    _syncHeatPulse();
+  }
+
+  void _scheduleComboExpiry() {
+    _comboTimer?.cancel();
+    final remaining = widget.session.comboRemaining();
+    if (remaining == null) return;
+    _comboTimer = Timer(remaining, () {
+      if (!mounted || !widget.session.expireCombo()) return;
+      _rewardTimer?.cancel();
+      _reward = null;
+      _syncHeatPulse();
+      setState(() {});
+      widget.onChanged();
+    });
+  }
+
+  void _syncHeatPulse() {
+    final shouldPulse = widget.session.combo >= 2 && !_reduceMotion;
+    if (shouldPulse && !_heatPulse.isAnimating) {
+      _heatPulse.repeat(reverse: true);
+    } else if (!shouldPulse && _heatPulse.isAnimating) {
+      _heatPulse.stop();
+      _heatPulse.value = 0;
+    }
+  }
+
+  void _resetRewardFeedback() {
+    _comboTimer?.cancel();
+    _rewardTimer?.cancel();
+    _reward = null;
+    _syncHeatPulse();
+  }
+
   void _rescue({required bool undo}) {
     final session = widget.session;
     if (!(undo ? session.undo() : session.clearTray())) return;
     _motion.stop();
     _flight = null;
+    _resetRewardFeedback();
     if (!_reduceMotion) {
       _highlight(
         session.board
@@ -134,6 +202,8 @@ class _GameScreenState extends State<GameScreen>
     if (_isPaused) return;
     final text = GameText.of(context);
     _isPaused = true;
+    _comboTimer?.cancel();
+    widget.session.pauseCombo();
     final action = await showModalBottomSheet<_PauseAction>(
       context: context,
       showDragHandle: true,
@@ -168,6 +238,8 @@ class _GameScreenState extends State<GameScreen>
     );
     if (!mounted) return;
     _isPaused = false;
+    widget.session.resumeCombo();
+    _scheduleComboExpiry();
     switch (action) {
       case _PauseAction.restart:
         widget.onRestart();
@@ -230,7 +302,7 @@ class _GameScreenState extends State<GameScreen>
                           ),
                         ),
                         const SizedBox(width: 8),
-                        _ProgressCount(session: session),
+                        _ScoreProgress(session: session),
                       ],
                     ),
                   );
@@ -288,7 +360,7 @@ class _GameScreenState extends State<GameScreen>
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       AnimatedBuilder(
-                        animation: _motion,
+                        animation: Listenable.merge([_motion, _heatPulse]),
                         builder: (context, _) => _buildTray(text),
                       ),
                       const SizedBox(height: 12),
@@ -366,121 +438,206 @@ class _GameScreenState extends State<GameScreen>
     final flight = _flight;
     final progress = _motion.value;
     final moving = flight != null && _motion.isAnimating;
-    final tray = moving && progress < .63 ? flight.oldTray : session.tray;
-    final matched = moving && progress >= .63
-        ? flight.move.matched
-        : const <Tile>[];
+    final flightEnd = flight?.flightEnd ?? 1;
+    final matching =
+        moving && flight.move.matched.isNotEmpty && progress >= flightEnd;
+    final matchProgress = matching
+        ? ((progress - flightEnd) / (1 - flightEnd)).clamp(0.0, 1.0)
+        : 0.0;
+    final tray = moving && progress < flightEnd ? flight.oldTray : session.tray;
     final danger = session.needsRescue;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: Palette.surface,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: danger ? Palette.alert.withValues(alpha: .6) : Palette.line,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(2, 0, 2, 7),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    text.say('Tray', '槽区'),
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  Text(
-                    '${session.tray.length} / ${GameSession.trayCapacity}',
-                    style: TextStyle(
-                      color: danger ? Palette.alert : Palette.muted,
-                    ),
-                  ),
-                ],
-              ),
+    final heatColor = switch (session.combo) {
+      >= 5 => Palette.hot,
+      >= 3 => Palette.warm,
+      >= 2 => Palette.accent,
+      _ => Palette.line,
+    };
+    final pulse = session.combo >= 2 ? _heatPulse.value : 0.0;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: Palette.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: danger
+                  ? Palette.alert.withValues(alpha: .6)
+                  : Color.lerp(heatColor, Palette.text, pulse * .18)!,
+              width: session.combo >= 3 ? 1.5 : 1,
             ),
-            Semantics(
-              label: text.say(
-                'Tray, ${session.tray.length} of 7',
-                '槽区，已占用 ${session.tray.length} 格，共 7 格',
-              ),
-              child: Row(
-                children: [
-                  for (
-                    var slot = 0;
-                    slot < GameSession.trayCapacity;
-                    slot++
-                  ) ...[
-                    if (slot > 0) const SizedBox(width: 4),
-                    Expanded(
-                      child: AspectRatio(
-                        key: _slots[slot],
-                        aspectRatio: 1,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: Palette.background,
-                            borderRadius: BorderRadius.circular(9),
-                            border: Border.all(color: Palette.line),
+            boxShadow: session.combo >= 2 && !_reduceMotion
+                ? [
+                    BoxShadow(
+                      color: heatColor.withValues(alpha: .12 + pulse * .12),
+                      blurRadius: 12 + pulse * 8,
+                      spreadRadius: pulse * 2,
+                    ),
+                  ]
+                : null,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 7),
+                  child: Row(
+                    children: [
+                      Text(
+                        text.say('Tray', '槽区'),
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      if (session.combo >= 2) ...[
+                        const SizedBox(width: 8),
+                        Text(
+                          session.combo >= 5
+                              ? text.say('In the zone', '渐入佳境')
+                              : text.say('Heating up', '持续升温'),
+                          style: TextStyle(
+                            color: heatColor,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
                           ),
-                          child:
-                              matched.isNotEmpty &&
-                                  slot >= flight!.move.slot - 2 &&
-                                  slot <= flight.move.slot
-                              ? ExcludeSemantics(
-                                  child: Opacity(
-                                    opacity: ((1 - progress) / .37).clamp(0, 1),
-                                    child: Transform.scale(
-                                      scale: 1 + (progress - .63) * .45,
-                                      child: TileToken(
-                                        matched[slot - flight.move.slot + 2]
-                                            .type,
-                                      ),
-                                    ),
-                                  ),
-                                )
-                              : slot < tray.length
-                              ? Semantics(
-                                  label: text.say(
-                                    'Slot ${slot + 1}, ${text.tile(tray[slot].type)}',
-                                    '第 ${slot + 1} 格，${text.tile(tray[slot].type)}',
-                                  ),
-                                  child: ExcludeSemantics(
-                                    child: TileToken(tray[slot].type),
-                                  ),
-                                )
-                              : const Center(
-                                  child: Icon(
-                                    Icons.circle,
-                                    size: 4,
-                                    color: Palette.line,
-                                  ),
-                                ),
+                        ),
+                      ],
+                      const Spacer(),
+                      Text(
+                        '${session.tray.length} / ${GameSession.trayCapacity}',
+                        style: TextStyle(
+                          color: danger ? Palette.alert : Palette.muted,
                         ),
                       ),
-                    ),
-                  ],
-                ],
+                    ],
+                  ),
+                ),
+                Semantics(
+                  label: text.say(
+                    'Tray, ${session.tray.length} of 7',
+                    '槽区，已占用 ${session.tray.length} 格，共 7 格',
+                  ),
+                  child: Row(
+                    children: [
+                      for (
+                        var slot = 0;
+                        slot < GameSession.trayCapacity;
+                        slot++
+                      ) ...[
+                        if (slot > 0) const SizedBox(width: 4),
+                        Expanded(
+                          child: AspectRatio(
+                            key: _slots[slot],
+                            aspectRatio: 1,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Palette.background,
+                                borderRadius: BorderRadius.circular(9),
+                                border: Border.all(color: Palette.line),
+                              ),
+                              child: _buildTraySlot(
+                                text,
+                                slot,
+                                tray,
+                                flight,
+                                matching,
+                                matchProgress,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (matching && !_reduceMotion)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _MatchParticlePainter(
+                  progress: matchProgress,
+                  color: tileStyles[flight.move.tile.type]!.tint,
+                  strong:
+                      flight.move.combo >= 3 ||
+                      flight.move.smartMove == SmartMove.trayClutch,
+                ),
               ),
             ),
-          ],
+          ),
+        if (_reward case final reward?)
+          Positioned(
+            left: 12,
+            right: 12,
+            top: -38,
+            child: _RewardBanner(text: text, reward: reward),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildTraySlot(
+    GameText text,
+    int slot,
+    List<Tile> tray,
+    _MoveAnimation? flight,
+    bool matching,
+    double matchProgress,
+  ) {
+    if (matching && slot >= flight!.move.slot - 2 && slot <= flight.move.slot) {
+      final matchIndex = slot - flight.move.slot + 2;
+      final gather = Curves.easeOut.transform(
+        (matchProgress / .28).clamp(0.0, 1.0),
+      );
+      final burst = ((matchProgress - .28) / .42).clamp(0.0, 1.0);
+      final opacity = matchProgress < .7 ? 1.0 : (1 - matchProgress) / .3;
+      return ExcludeSemantics(
+        child: Opacity(
+          opacity: opacity.clamp(0.0, 1.0),
+          child: Transform.translate(
+            offset: Offset((1 - matchIndex) * gather * 8, -gather * 3),
+            child: Transform.scale(
+              scale: 1 + math.sin(burst * math.pi) * .1 - burst * .12,
+              child: TileToken(flight.move.matched[matchIndex].type),
+            ),
+          ),
         ),
-      ),
+      );
+    }
+    if (slot < tray.length) {
+      return Semantics(
+        label: text.say(
+          'Slot ${slot + 1}, ${text.tile(tray[slot].type)}',
+          '第 ${slot + 1} 格，${text.tile(tray[slot].type)}',
+        ),
+        child: ExcludeSemantics(child: TileToken(tray[slot].type)),
+      );
+    }
+    return const Center(
+      child: Icon(Icons.circle, size: 4, color: Palette.line),
     );
   }
 
   Widget _buildFlight() {
     final flight = _flight;
     final position = _motion.value;
-    if (flight == null || !_motion.isAnimating || position >= .63) {
+    if (flight == null ||
+        !_motion.isAnimating ||
+        position >= flight.flightEnd) {
       return const SizedBox.shrink();
     }
-    final progress = Curves.easeInOutCubic.transform(position / .63);
+    final normalized = position / flight.flightEnd;
+    final progress = Curves.easeOutCubic.transform(normalized);
     final center =
         Offset.lerp(flight.origin, flight.target, progress)! -
-        Offset(0, math.sin(progress * math.pi) * 24);
+        Offset(
+          0,
+          math.sin(progress * math.pi) * (flight.reduceMotion ? 0 : 34),
+        );
+    final opacity = flight.reduceMotion ? 1 - normalized : 1.0;
     return Stack(
       children: [
         Positioned(
@@ -488,7 +645,10 @@ class _GameScreenState extends State<GameScreen>
           top: center.dy - 19,
           width: 38,
           height: 38,
-          child: ExcludeSemantics(child: TileToken(flight.move.tile.type)),
+          child: Opacity(
+            opacity: opacity.clamp(0.0, 1.0),
+            child: ExcludeSemantics(child: TileToken(flight.move.tile.type)),
+          ),
         ),
       ],
     );
@@ -597,16 +757,144 @@ class _GameScreenState extends State<GameScreen>
 enum _PauseAction { restart, exit }
 
 class _MoveAnimation {
-  const _MoveAnimation(this.move, this.oldTray, this.origin, this.target);
+  const _MoveAnimation(
+    this.move,
+    this.oldTray,
+    this.origin,
+    this.target, {
+    required this.reduceMotion,
+  });
 
   final MoveResult move;
   final List<Tile> oldTray;
   final Offset origin;
   final Offset target;
+  final bool reduceMotion;
+
+  double get flightEnd => move.matched.isEmpty ? 1 : .45;
 }
 
-class _ProgressCount extends StatelessWidget {
-  const _ProgressCount({required this.session});
+class _RewardBanner extends StatelessWidget {
+  const _RewardBanner({required this.text, required this.reward});
+
+  final GameText text;
+  final MoveResult reward;
+
+  @override
+  Widget build(BuildContext context) {
+    final action = switch (reward.smartMove) {
+      SmartMove.none => null,
+      SmartMove.breakthrough => text.say('Breakthrough', '破局'),
+      SmartMove.deepAdvance => text.say('Deep advance', '深入推进'),
+      SmartMove.trayClutch => text.say('Tray clutch', '槽尾绝杀'),
+    };
+    final combo = reward.combo >= 2
+        ? text.say('Combo x${reward.combo}', '连击 x${reward.combo}')
+        : null;
+    final title = reward.isOnFire
+        ? text.say('In the zone', '渐入佳境')
+        : (combo ?? action ?? text.say('Matched', '消除成功'));
+    final detail = [
+      if (combo != null && title != combo) combo,
+      if (action != null)
+        '$action x${reward.decisionMultiplier.toStringAsFixed(2)}',
+      '+${reward.scoreEarned}',
+    ].join('  ·  ');
+    return Semantics(
+      liveRegion: true,
+      label: '$title, $detail',
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: Palette.background.withValues(alpha: .94),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Palette.warm.withValues(alpha: .6)),
+          boxShadow: [
+            BoxShadow(
+              color: Palette.hot.withValues(alpha: .22),
+              blurRadius: 12,
+            ),
+          ],
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              Text(
+                title,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Palette.warm,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+              Text(
+                detail,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Palette.text,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MatchParticlePainter extends CustomPainter {
+  const _MatchParticlePainter({
+    required this.progress,
+    required this.color,
+    required this.strong,
+  });
+
+  final double progress;
+  final Color color;
+  final bool strong;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height * .68);
+    final particleProgress = Curves.easeOut.transform(progress);
+    final opacity = (1 - progress).clamp(0.0, 1.0);
+    final count = strong ? 18 : 10;
+    final paint = Paint()..style = PaintingStyle.fill;
+    for (var index = 0; index < count; index++) {
+      final angle = index * math.pi * 2 / count + (index.isOdd ? .16 : 0);
+      final distance = (strong ? 54.0 : 38.0) * particleProgress;
+      final position =
+          center + Offset(math.cos(angle), math.sin(angle)) * distance;
+      paint.color = Color.lerp(
+        color,
+        Palette.warm,
+        index / count,
+      )!.withValues(alpha: opacity * .9);
+      canvas.drawCircle(position, (strong ? 3.3 : 2.6) * opacity, paint);
+    }
+    if (strong) {
+      paint
+        ..color = Palette.warm.withValues(alpha: opacity * .45)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2;
+      canvas.drawCircle(center, 34 * particleProgress, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MatchParticlePainter oldDelegate) =>
+      progress != oldDelegate.progress ||
+      color != oldDelegate.color ||
+      strong != oldDelegate.strong;
+}
+
+class _ScoreProgress extends StatelessWidget {
+  const _ScoreProgress({required this.session});
 
   final GameSession session;
 
@@ -616,16 +904,24 @@ class _ProgressCount extends StatelessWidget {
     final total = session.level.tiles.length;
     final cleared = total - session.remaining;
     return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 103),
+      constraints: const BoxConstraints(maxWidth: 92),
       child: Semantics(
         label: text.say(
-          '$cleared of $total tiles cleared',
-          '已消除 $cleared 张，共 $total 张',
+          '${session.score} points, $cleared of $total tiles cleared',
+          '${session.score} 分，已消除 $cleared 张，共 $total 张',
         ),
         excludeSemantics: true,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
+            Text(
+              text.say('${session.score} pts', '${session.score} 分'),
+              style: const TextStyle(
+                color: Palette.warm,
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+            const SizedBox(height: 3),
             Text(
               '$cleared / $total',
               style: const TextStyle(

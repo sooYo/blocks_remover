@@ -47,10 +47,9 @@ class BoardGeometry {
       position: target + direction,
       target: target,
       projection: OrthographicProjection(
-        size: OrthographicSize.contain(
-          (rightEdge - left) * 1.16,
-          (top - bottom) * 1.16,
-        ),
+        // Use the largest shipped board frame so sparse levels stay centered
+        // without changing the apparent tile size.
+        size: OrthographicSize.contain(_frameWidth, _frameHeight),
         far: 60,
       ),
     );
@@ -60,6 +59,8 @@ class BoardGeometry {
   static const tileWidth = .94;
   static const tileHeight = .24;
   static const layerHeight = .24;
+  static const _frameWidth = 7.96;
+  static const _frameHeight = 6.43;
   late final OrthographicCamera camera;
 
   // Rows increase down the board; the orthographic camera faces positive Z.

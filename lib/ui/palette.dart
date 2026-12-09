@@ -18,4 +18,6 @@ abstract final class Palette {
   static const onAccent = Color(0xff281e43);
   static const success = Color(0xffdcefa9);
   static const alert = Color(0xffffc8aa);
+  static const warm = Color(0xffffd36a);
+  static const hot = Color(0xffff8a5b);
 }
