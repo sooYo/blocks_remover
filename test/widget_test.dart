@@ -9,7 +9,10 @@ import 'dart:io';
 import 'package:flame_learn/game/progress.dart';
 import 'package:flame_learn/game/session.dart';
 import 'package:flame_learn/main.dart';
+import 'package:flame_learn/models/block.dart';
+import 'package:flame_learn/models/level.dart';
 import 'package:flame_learn/ui/board_view.dart';
+import 'package:flame_learn/ui/tile_style.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -79,6 +82,58 @@ void main() {
     expect(tester.getSize(find.byType(BoardView)).width, greaterThan(500));
     expect(tester.takeException(), isNull);
   });
+
+  for (final interval in [40, 400]) {
+    testWidgets(
+      'keeps the first two tiles until the third lands ($interval ms)',
+      (tester) async {
+        final level = Level(
+          id: 1,
+          shape: BoardShape.square,
+          tiles: const [
+            Tile(0, Block.bull, 0, 0, 0),
+            Tile(1, Block.bull, 2, 0, 0),
+            Tile(2, Block.bull, 4, 0, 0),
+            Tile(3, Block.chair, 6, 0, 0),
+          ],
+          solution: const [],
+        );
+        final session = GameSession(level);
+        await tester.pumpWidget(
+          MyApp(
+            levels: [level, ...readLevels().skip(1)],
+            store: _MemoryStore(File('unused.json')),
+            progress: PlayerProgress(
+              session: session,
+              settings: const PlayerSettings(sound: false, haptics: false),
+            ),
+          ),
+        );
+        await tester.tap(find.text('Continue'));
+        await tester.pump();
+
+        final board = find.byType(BoardView);
+        final tilesInTray = find.descendant(
+          of: find.byType(AspectRatio),
+          matching: find.byType(TileToken),
+        );
+        for (var id = 0; id < 3; id++) {
+          tester.widget<BoardView>(board).onPick!(id, tester.getCenter(board));
+          await tester.pump();
+          if (id < 2) await tester.pump(Duration(milliseconds: interval));
+        }
+
+        expect(session.tray, isEmpty);
+        expect(tilesInTray, findsNWidgets(interval == 40 ? 0 : 2));
+        await tester.pump(const Duration(milliseconds: 360));
+        expect(tilesInTray, findsNWidgets(2));
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(tilesInTray, findsNWidgets(3));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(tilesInTray, findsNothing);
+      },
+    );
+  }
 }
 
 class _MemoryStore extends ProgressStore {

@@ -47,6 +47,10 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   final _slots = List.generate(GameSession.trayCapacity, (_) => GlobalKey());
   late final AnimationController _heatPulse;
   final List<_MoveAnimation> _flights = [];
+  late final AnimationController _scoreMotion;
+  int _scoreStart = 0;
+  int _scoreEnd = 0;
+  int _scoreEarned = 0;
   MoveResult? _reward;
   bool _isPaused = false;
   Set<int> _highlighted = {};
@@ -59,15 +63,22 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
 
   Listenable get _animationListenable => Listenable.merge([
     _heatPulse,
+    _scoreMotion,
     ..._flights.map((flight) => flight.controller),
   ]);
 
   @override
   void initState() {
     super.initState();
+    _scoreStart = widget.session.score;
+    _scoreEnd = widget.session.score;
     _heatPulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
+    );
+    _scoreMotion = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 720),
     );
     _scheduleComboExpiry();
   }
@@ -86,6 +97,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     for (final flight in _flights) {
       flight.dispose();
     }
+    _scoreMotion.dispose();
     _heatPulse.dispose();
     _feedback.dispose();
     super.dispose();
@@ -94,22 +106,21 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   void _take(int id, Offset origin) {
     if (_isPaused) return;
     final session = widget.session;
+    final scoreBefore = session.score;
     final move = session.take(id);
     if (move == null) return;
+    if (move.scoreEarned > 0) {
+      _scoreStart = scoreBefore;
+      _scoreEnd = session.score;
+      _scoreEarned = move.scoreEarned;
+      _scoreMotion.forward(from: 0);
+    }
     _syncHeatPulse();
     final slot =
         _slots[move.slot].currentContext?.findRenderObject() as RenderBox?;
     final screen = _screenKey.currentContext?.findRenderObject() as RenderBox?;
     if (slot != null && screen != null) {
       final target = slot.localToGlobal(slot.size.center(Offset.zero));
-      final matchedIds = move.matched.map((tile) => tile.id).toSet();
-      for (final flight
-          in _flights
-              .where((flight) => matchedIds.contains(flight.move.tile.id))
-              .toList()) {
-        flight.dispose();
-        _flights.remove(flight);
-      }
       final flight = _MoveAnimation(
         vsync: this,
         move: move,
@@ -118,7 +129,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
         reduceMotion: _reduceMotion,
         duration: Duration(
           milliseconds: _reduceMotion
-              ? 120
+              ? (move.matched.isEmpty ? 120 : 200)
               : (move.matched.isEmpty ? 380 : 850),
         ),
         onComplete: (flight) {
@@ -322,7 +333,22 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        _ScoreProgress(session: session),
+                        AnimatedBuilder(
+                          animation: _scoreMotion,
+                          builder: (context, _) => _ScoreProgress(
+                            session: session,
+                            score: _scoreMotion.isAnimating
+                                ? (_scoreStart +
+                                          (_scoreEnd - _scoreStart) *
+                                              Curves.easeOutCubic.transform(
+                                                _scoreMotion.value,
+                                              ))
+                                      .round()
+                                : session.score,
+                            scoreEarned: _scoreEarned,
+                            scoreProgress: _scoreMotion.value,
+                          ),
+                        ),
                       ],
                     ),
                   );
@@ -468,9 +494,9 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
         ? ((progress - flightEnd) / (1 - flightEnd)).clamp(0.0, 1.0)
         : 0.0;
     final tray = session.tray;
-    final pendingSlots = _flights
+    final pendingTiles = _flights
         .where((flight) => flight.move.matched.isEmpty)
-        .map((flight) => flight.move.slot)
+        .map((flight) => flight.move.tile.id)
         .toSet();
     final danger = session.needsRescue;
     final heatColor = switch (session.combo) {
@@ -568,7 +594,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                                 slot,
                                 tray,
                                 flight,
-                                pendingSlots,
+                                pendingTiles,
                                 matching,
                                 matchProgress,
                               ),
@@ -590,6 +616,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                 painter: _MatchParticlePainter(
                   progress: matchProgress,
                   color: tileStyles[flight.move.tile.type]!.tint,
+                  firstSlot: flight.move.slot - 2,
                   strong:
                       flight.move.combo >= 3 ||
                       flight.move.smartMove == SmartMove.trayClutch,
@@ -612,12 +639,22 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     int slot,
     List<Tile> tray,
     _MoveAnimation? flight,
-    Set<int> pendingSlots,
+    Set<int> pendingTiles,
     bool matching,
     double matchProgress,
   ) {
-    if (matching && slot >= flight!.move.slot - 2 && slot <= flight.move.slot) {
+    if (flight != null &&
+        slot >= flight.move.slot - 2 &&
+        slot <= flight.move.slot) {
       final matchIndex = slot - flight.move.slot + 2;
+      final tile = flight.move.matched[matchIndex];
+      if (!matching) {
+        // Keep landed tiles in place while the final tile is still in flight.
+        if (slot == flight.move.slot || pendingTiles.contains(tile.id)) {
+          return const SizedBox.shrink();
+        }
+        return ExcludeSemantics(child: TileToken(tile.type));
+      }
       final gather = Curves.easeOut.transform(
         (matchProgress / .28).clamp(0.0, 1.0),
       );
@@ -630,14 +667,14 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
             offset: Offset((1 - matchIndex) * gather * 8, -gather * 3),
             child: Transform.scale(
               scale: 1 + math.sin(burst * math.pi) * .1 - burst * .12,
-              child: TileToken(flight.move.matched[matchIndex].type),
+              child: TileToken(tile.type),
             ),
           ),
         ),
       );
     }
     if (slot < tray.length) {
-      if (pendingSlots.contains(slot)) return const SizedBox.shrink();
+      if (pendingTiles.contains(tray[slot].id)) return const SizedBox.shrink();
       return Semantics(
         label: text.say(
           'Slot ${slot + 1}, ${text.tile(tray[slot].type)}',
@@ -810,7 +847,7 @@ class _MoveAnimation {
   final ValueChanged<_MoveAnimation> onComplete;
   final AnimationController controller;
 
-  double get flightEnd => move.matched.isEmpty ? 1 : .45;
+  double get flightEnd => move.matched.isEmpty ? 1 : (reduceMotion ? .6 : .45);
 
   void dispose() => controller.dispose();
 }
@@ -948,38 +985,74 @@ class _MatchParticlePainter extends CustomPainter {
   const _MatchParticlePainter({
     required this.progress,
     required this.color,
+    required this.firstSlot,
     required this.strong,
   });
 
   final double progress;
   final Color color;
+  final int firstSlot;
   final bool strong;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height * .68);
-    final particleProgress = Curves.easeOut.transform(progress);
-    final opacity = (1 - progress).clamp(0.0, 1.0);
-    final count = strong ? 18 : 10;
+    final t = progress.clamp(0.0, 1.0);
     final paint = Paint()..style = PaintingStyle.fill;
-    for (var index = 0; index < count; index++) {
-      final angle = index * math.pi * 2 / count + (index.isOdd ? .16 : 0);
-      final distance = (strong ? 54.0 : 38.0) * particleProgress;
-      final position =
-          center + Offset(math.cos(angle), math.sin(angle)) * distance;
-      paint.color = Color.lerp(
-        color,
-        Palette.warm,
-        index / count,
-      )!.withValues(alpha: opacity * .9);
-      canvas.drawCircle(position, (strong ? 3.3 : 2.6) * opacity, paint);
-    }
-    if (strong) {
+    for (var sourceIndex = 0; sourceIndex < 3; sourceIndex++) {
+      final origin = Offset(
+        size.width * ((firstSlot + sourceIndex + .5) / 7),
+        size.height * .68,
+      );
+      final ringProgress = Curves.easeOutCubic.transform(t);
       paint
-        ..color = Palette.warm.withValues(alpha: opacity * .45)
+        ..color = color.withValues(alpha: (1 - t) * .36)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2;
-      canvas.drawCircle(center, 34 * particleProgress, paint);
+        ..strokeWidth = 1.4;
+      canvas.drawCircle(origin, 10 + ringProgress * (strong ? 42 : 30), paint);
+      paint
+        ..color = Palette.text.withValues(alpha: math.pow(1 - t, 2).toDouble())
+        ..style = PaintingStyle.fill;
+      canvas.drawCircle(origin, (1 - t) * (strong ? 15 : 11), paint);
+
+      final count = strong ? 24 : 16;
+      for (var index = 0; index < count; index++) {
+        final seed = sourceIndex * 37 + index * 17;
+        final angle = index * math.pi * 2 / count + (seed % 11) * .035;
+        final speed = 28.0 + (seed % 43) + (index.isEven ? 14 : 0);
+        final drift = Offset(math.cos(angle), math.sin(angle)) * speed * t;
+        final gravity = Offset(0, (22 + seed % 24) * t * t);
+        final position = origin + drift + gravity;
+        final life = ((t - (seed % 7) * .018) / (1 - (seed % 7) * .018)).clamp(
+          0.0,
+          1.0,
+        );
+        final opacity = math.pow(1 - life, 1.6).toDouble();
+        final radius = (2.2 + (seed % 5) * .45) * (1 - life * .55);
+        paint.color = Color.lerp(
+          color,
+          index.isEven ? Palette.warm : Palette.text,
+          (index % 5) / 5,
+        )!.withValues(alpha: opacity);
+        if (index % 4 == 0) {
+          canvas.save();
+          canvas.translate(position.dx, position.dy);
+          canvas.rotate(angle + t * (index.isEven ? 8 : -8));
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromCenter(
+                center: Offset.zero,
+                width: radius * 2.4,
+                height: radius,
+              ),
+              Radius.circular(radius),
+            ),
+            paint,
+          );
+          canvas.restore();
+        } else {
+          canvas.drawCircle(position, radius, paint);
+        }
+      }
     }
   }
 
@@ -987,55 +1060,89 @@ class _MatchParticlePainter extends CustomPainter {
   bool shouldRepaint(_MatchParticlePainter oldDelegate) =>
       progress != oldDelegate.progress ||
       color != oldDelegate.color ||
+      firstSlot != oldDelegate.firstSlot ||
       strong != oldDelegate.strong;
 }
 
 class _ScoreProgress extends StatelessWidget {
-  const _ScoreProgress({required this.session});
+  const _ScoreProgress({
+    required this.session,
+    required this.score,
+    required this.scoreEarned,
+    required this.scoreProgress,
+  });
 
   final GameSession session;
+  final int score;
+  final int scoreEarned;
+  final double scoreProgress;
 
   @override
   Widget build(BuildContext context) {
     final text = GameText.of(context);
     final total = session.level.tiles.length;
     final cleared = total - session.remaining;
+    final scorePhase = Curves.easeOutCubic.transform(
+      (scoreProgress / .45).clamp(0.0, 1.0),
+    );
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 92),
       child: Semantics(
         label: text.say(
-          '${session.score} points, $cleared of $total tiles cleared',
-          '${session.score} 分，已消除 $cleared 张，共 $total 张',
+          '$score points, $cleared of $total tiles cleared',
+          '$score 分，已消除 $cleared 张，共 $total 张',
         ),
         excludeSemantics: true,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.end,
+        child: Stack(
+          clipBehavior: Clip.none,
           children: [
-            Text(
-              text.say('${session.score} pts', '${session.score} 分'),
-              style: const TextStyle(
-                color: Palette.warm,
-                fontWeight: FontWeight.w900,
-              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  text.say('$score pts', '$score 分'),
+                  style: const TextStyle(
+                    color: Palette.warm,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '$cleared / $total',
+                  style: const TextStyle(
+                    color: Palette.accent,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: LinearProgressIndicator(
+                    value: cleared / total,
+                    minHeight: 5,
+                    color: Palette.accent,
+                    backgroundColor: Palette.raised,
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 3),
-            Text(
-              '$cleared / $total',
-              style: const TextStyle(
-                color: Palette.accent,
-                fontWeight: FontWeight.w800,
+            if (scoreEarned > 0 && scoreProgress < .72)
+              Positioned(
+                right: 0,
+                top: -8 - scorePhase * 18,
+                child: Opacity(
+                  opacity: (1 - scoreProgress / .72).clamp(0.0, 1.0),
+                  child: Text(
+                    '+$scoreEarned',
+                    style: const TextStyle(
+                      color: Palette.warm,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w900,
+                      shadows: [Shadow(color: Palette.hot, blurRadius: 8)],
+                    ),
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: LinearProgressIndicator(
-                value: cleared / total,
-                minHeight: 5,
-                color: Palette.accent,
-                backgroundColor: Palette.raised,
-              ),
-            ),
           ],
         ),
       ),
