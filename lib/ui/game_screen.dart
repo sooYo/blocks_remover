@@ -45,9 +45,8 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   final _feedback = GameFeedback();
   final _screenKey = GlobalKey();
   final _slots = List.generate(GameSession.trayCapacity, (_) => GlobalKey());
-  late final AnimationController _motion;
   late final AnimationController _heatPulse;
-  _MoveAnimation? _flight;
+  final List<_MoveAnimation> _flights = [];
   MoveResult? _reward;
   bool _isPaused = false;
   Set<int> _highlighted = {};
@@ -58,10 +57,14 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   bool get _reduceMotion =>
       widget.settings.reduceMotion || MediaQuery.disableAnimationsOf(context);
 
+  Listenable get _animationListenable => Listenable.merge([
+    _heatPulse,
+    ..._flights.map((flight) => flight.controller),
+  ]);
+
   @override
   void initState() {
     super.initState();
-    _motion = AnimationController(vsync: this);
     _heatPulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
@@ -80,16 +83,17 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     _highlightTimer?.cancel();
     _comboTimer?.cancel();
     _rewardTimer?.cancel();
-    _motion.dispose();
+    for (final flight in _flights) {
+      flight.dispose();
+    }
     _heatPulse.dispose();
     _feedback.dispose();
     super.dispose();
   }
 
   void _take(int id, Offset origin) {
-    if (_isPaused || _motion.isAnimating) return;
+    if (_isPaused) return;
     final session = widget.session;
-    final oldTray = session.tray;
     final move = session.take(id);
     if (move == null) return;
     _syncHeatPulse();
@@ -98,17 +102,31 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     final screen = _screenKey.currentContext?.findRenderObject() as RenderBox?;
     if (slot != null && screen != null) {
       final target = slot.localToGlobal(slot.size.center(Offset.zero));
-      _flight = _MoveAnimation(
-        move,
-        oldTray,
-        screen.globalToLocal(origin),
-        screen.globalToLocal(target),
+      final matchedIds = move.matched.map((tile) => tile.id).toSet();
+      for (final flight
+          in _flights
+              .where((flight) => matchedIds.contains(flight.move.tile.id))
+              .toList()) {
+        flight.dispose();
+        _flights.remove(flight);
+      }
+      final flight = _MoveAnimation(
+        vsync: this,
+        move: move,
+        origin: screen.globalToLocal(origin),
+        target: screen.globalToLocal(target),
         reduceMotion: _reduceMotion,
+        duration: Duration(
+          milliseconds: _reduceMotion
+              ? 120
+              : (move.matched.isEmpty ? 380 : 850),
+        ),
+        onComplete: (flight) {
+          _flights.remove(flight);
+          if (mounted) setState(() {});
+        },
       );
-      _motion.duration = Duration(
-        milliseconds: _reduceMotion ? 120 : (move.matched.isEmpty ? 380 : 850),
-      );
-      _motion.forward(from: 0);
+      _flights.add(flight);
       if (!_reduceMotion) _highlight(move.unlocked);
     }
     _presentReward(move);
@@ -172,8 +190,10 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   void _rescue({required bool undo}) {
     final session = widget.session;
     if (!(undo ? session.undo() : session.clearTray())) return;
-    _motion.stop();
-    _flight = null;
+    for (final flight in _flights.toList()) {
+      flight.dispose();
+    }
+    _flights.clear();
     _resetRewardFeedback();
     if (!_reduceMotion) {
       _highlight(
@@ -360,7 +380,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       AnimatedBuilder(
-                        animation: Listenable.merge([_motion, _heatPulse]),
+                        animation: _animationListenable,
                         builder: (context, _) => _buildTray(text),
                       ),
                       const SizedBox(height: 12),
@@ -418,7 +438,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                         padded,
                       IgnorePointer(
                         child: AnimatedBuilder(
-                          animation: _motion,
+                          animation: _animationListenable,
                           builder: (context, _) => _buildFlight(),
                         ),
                       ),
@@ -435,16 +455,23 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
 
   Widget _buildTray(GameText text) {
     final session = widget.session;
-    final flight = _flight;
-    final progress = _motion.value;
-    final moving = flight != null && _motion.isAnimating;
+    final matchingFlights = _flights
+        .where((flight) => flight.move.matched.isNotEmpty)
+        .toList();
+    final flight = matchingFlights.isEmpty ? null : matchingFlights.last;
+    final progress = flight?.controller.value ?? 0;
+    final moving = flight != null;
     final flightEnd = flight?.flightEnd ?? 1;
     final matching =
         moving && flight.move.matched.isNotEmpty && progress >= flightEnd;
     final matchProgress = matching
         ? ((progress - flightEnd) / (1 - flightEnd)).clamp(0.0, 1.0)
         : 0.0;
-    final tray = moving && progress < flightEnd ? flight.oldTray : session.tray;
+    final tray = session.tray;
+    final pendingSlots = _flights
+        .where((flight) => flight.move.matched.isEmpty)
+        .map((flight) => flight.move.slot)
+        .toSet();
     final danger = session.needsRescue;
     final heatColor = switch (session.combo) {
       >= 5 => Palette.hot,
@@ -491,14 +518,15 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                       ),
                       if (session.combo >= 2) ...[
                         const SizedBox(width: 8),
-                        Text(
-                          session.combo >= 5
-                              ? text.say('In the zone', '渐入佳境')
-                              : text.say('Heating up', '持续升温'),
-                          style: TextStyle(
+                        Semantics(
+                          label: text.say(
+                            'Combo x${session.combo}',
+                            '连击 x${session.combo}',
+                          ),
+                          child: _HeatMeter(
+                            level: session.combo.clamp(1, 5),
                             color: heatColor,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w800,
+                            pulse: pulse,
                           ),
                         ),
                       ],
@@ -540,6 +568,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
                                 slot,
                                 tray,
                                 flight,
+                                pendingSlots,
                                 matching,
                                 matchProgress,
                               ),
@@ -570,10 +599,9 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
           ),
         if (_reward case final reward?)
           Positioned(
-            left: 12,
-            right: 12,
-            top: -38,
-            child: _RewardBanner(text: text, reward: reward),
+            right: 14,
+            top: -26,
+            child: _RewardBadge(text: text, reward: reward),
           ),
       ],
     );
@@ -584,6 +612,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
     int slot,
     List<Tile> tray,
     _MoveAnimation? flight,
+    Set<int> pendingSlots,
     bool matching,
     double matchProgress,
   ) {
@@ -608,6 +637,7 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
       );
     }
     if (slot < tray.length) {
+      if (pendingSlots.contains(slot)) return const SizedBox.shrink();
       return Semantics(
         label: text.say(
           'Slot ${slot + 1}, ${text.tile(tray[slot].type)}',
@@ -622,13 +652,14 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildFlight() {
-    final flight = _flight;
-    final position = _motion.value;
-    if (flight == null ||
-        !_motion.isAnimating ||
-        position >= flight.flightEnd) {
-      return const SizedBox.shrink();
-    }
+    return Stack(
+      children: [for (final flight in _flights) _flightTile(flight)],
+    );
+  }
+
+  Widget _flightTile(_MoveAnimation flight) {
+    final position = flight.controller.value;
+    if (position >= flight.flightEnd) return const SizedBox.shrink();
     final normalized = position / flight.flightEnd;
     final progress = Curves.easeOutCubic.transform(normalized);
     final center =
@@ -757,25 +788,35 @@ class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
 enum _PauseAction { restart, exit }
 
 class _MoveAnimation {
-  const _MoveAnimation(
-    this.move,
-    this.oldTray,
-    this.origin,
-    this.target, {
+  _MoveAnimation({
+    required TickerProvider vsync,
+    required this.move,
+    required this.origin,
+    required this.target,
     required this.reduceMotion,
-  });
+    required Duration duration,
+    required this.onComplete,
+  }) : controller = AnimationController(vsync: vsync, duration: duration) {
+    controller.addStatusListener((status) {
+      if (status == AnimationStatus.completed) onComplete(this);
+    });
+    controller.forward();
+  }
 
   final MoveResult move;
-  final List<Tile> oldTray;
   final Offset origin;
   final Offset target;
   final bool reduceMotion;
+  final ValueChanged<_MoveAnimation> onComplete;
+  final AnimationController controller;
 
   double get flightEnd => move.matched.isEmpty ? 1 : .45;
+
+  void dispose() => controller.dispose();
 }
 
-class _RewardBanner extends StatelessWidget {
-  const _RewardBanner({required this.text, required this.reward});
+class _RewardBadge extends StatelessWidget {
+  const _RewardBadge({required this.text, required this.reward});
 
   final GameText text;
   final MoveResult reward;
@@ -794,57 +835,113 @@ class _RewardBanner extends StatelessWidget {
     final title = reward.isOnFire
         ? text.say('In the zone', '渐入佳境')
         : (combo ?? action ?? text.say('Matched', '消除成功'));
-    final detail = [
-      if (combo != null && title != combo) combo,
-      if (action != null)
-        '$action x${reward.decisionMultiplier.toStringAsFixed(2)}',
-      '+${reward.scoreEarned}',
-    ].join('  ·  ');
+    final detail = '+${reward.scoreEarned}';
+    final accent = reward.isOnFire
+        ? Palette.hot
+        : reward.smartMove == SmartMove.none
+        ? Palette.accent
+        : Palette.warm;
+    final icon = switch (reward.smartMove) {
+      SmartMove.none =>
+        reward.isOnFire
+            ? Icons.local_fire_department_rounded
+            : Icons.bolt_rounded,
+      SmartMove.breakthrough => Icons.hub_rounded,
+      SmartMove.deepAdvance => Icons.south_rounded,
+      SmartMove.trayClutch => Icons.local_fire_department_rounded,
+    };
     return Semantics(
       liveRegion: true,
       label: '$title, $detail',
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: Palette.background.withValues(alpha: .94),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: Palette.warm.withValues(alpha: .6)),
-          boxShadow: [
-            BoxShadow(
-              color: Palette.hot.withValues(alpha: .22),
-              blurRadius: 12,
+      child: SizedBox(
+        width: 78,
+        height: 78,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Palette.background.withValues(alpha: .9),
+                border: Border.all(color: accent, width: 2),
+                boxShadow: [
+                  BoxShadow(
+                    color: accent.withValues(alpha: .35),
+                    blurRadius: 16,
+                  ),
+                ],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Icon(icon, color: accent, size: 28),
+              ),
+            ),
+            Positioned(
+              bottom: 1,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  child: Text(
+                    reward.combo >= 2 ? 'x${reward.combo}' : detail,
+                    style: const TextStyle(
+                      color: Palette.onAccent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ),
+              ),
             ),
           ],
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          child: Wrap(
-            alignment: WrapAlignment.center,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            children: [
-              Text(
-                title,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Palette.warm,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              Text(
-                detail,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Palette.text,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
         ),
       ),
     );
   }
+}
+
+class _HeatMeter extends StatelessWidget {
+  const _HeatMeter({
+    required this.level,
+    required this.color,
+    required this.pulse,
+  });
+
+  final int level;
+  final Color color;
+  final double pulse;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      for (var index = 1; index <= 5; index++) ...[
+        if (index > 1) const SizedBox(width: 2),
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          width: 5,
+          height: 6 + index * 1.5,
+          decoration: BoxDecoration(
+            color: index <= level
+                ? color.withValues(
+                    alpha: index == level ? .72 + pulse * .28 : 1,
+                  )
+                : Palette.line,
+            borderRadius: BorderRadius.circular(3),
+            boxShadow: index == level && level >= 5
+                ? [BoxShadow(color: color.withValues(alpha: .7), blurRadius: 7)]
+                : null,
+          ),
+        ),
+      ],
+    ],
+  );
 }
 
 class _MatchParticlePainter extends CustomPainter {
